@@ -1,0 +1,271 @@
+diff --git a/mobile/android/android-components/components/browser/thumbnails/src/main/java/mozilla/components/browser/thumbnails/BrowserThumbnails.kt b/mobile/android/android-components/components/browser/thumbnails/src/main/java/mozilla/components/browser/thumbnails/BrowserThumbnails.kt
+index 44076363..0fea4ab4 100644
+--- a/mobile/android/android-components/components/browser/thumbnails/src/main/java/mozilla/components/browser/thumbnails/BrowserThumbnails.kt
++++ b/mobile/android/android-components/components/browser/thumbnails/src/main/java/mozilla/components/browser/thumbnails/BrowserThumbnails.kt
+@@ -5,6 +5,7 @@
+ package mozilla.components.browser.thumbnails
+ 
+ import android.content.Context
++import android.graphics.Bitmap
+ import androidx.annotation.VisibleForTesting
+ import kotlinx.coroutines.CoroutineDispatcher
+ import kotlinx.coroutines.CoroutineScope
+@@ -57,19 +58,35 @@ class BrowserThumbnails(
+     /**
+      * Requests a screenshot to be taken that can be observed from [BrowserStore] if successful. The request can fail
+      * if the device is low on memory or if there is no tab attached to the [EngineView].
++     *
++     * @param onScreenshotResult Optional callback that is always invoked once the capture attempt
++     * has completed. It receives the freshly captured [Bitmap], or `null` if no screenshot could be
++     * taken (for example when the device is low on memory, when there is no tab attached to the
++     * [EngineView], or when the engine returned no bitmap).
++     *
++     * When a non-null bitmap is provided, the [BrowserStore] has already been updated with the new
++     * thumbnail before this callback runs. This lets callers wait for an up-to-date thumbnail
++     * before acting on it - for example, navigating to the tabs tray only once the current tab's
++     * preview reflects the latest state of the page instead of a stale, previously captured one.
+      */
+-    fun requestScreenshot() {
+-        if (!isLowOnMemory()) {
+-            // Create a local reference to prevent capturing "this" in the lambda
+-            // which would leak the context if the view is destroyed before the
+-            // callback is invoked. This is a workaround for:
+-            // https://bugzilla.mozilla.org/show_bug.cgi?id=1678364
+-            val store = this.store
+-            engineView.captureThumbnail {
+-                val bitmap = it ?: return@captureThumbnail
+-                val tabId = store.state.selectedTabId ?: return@captureThumbnail
++    fun requestScreenshot(onScreenshotResult: ((Bitmap?) -> Unit)? = null) {
++        if (isLowOnMemory()) {
++            onScreenshotResult?.invoke(null)
++            return
++        }
+ 
++        // Create a local reference to prevent capturing "this" in the lambda
++        // which would leak the context if the view is destroyed before the
++        // callback is invoked. This is a workaround for:
++        // https://bugzilla.mozilla.org/show_bug.cgi?id=1678364
++        val store = this.store
++        engineView.captureThumbnail { bitmap ->
++            val tabId = store.state.selectedTabId
++            if (bitmap != null && tabId != null) {
+                 store.dispatch(ContentAction.UpdateThumbnailAction(tabId, bitmap))
++                onScreenshotResult?.invoke(bitmap)
++            } else {
++                onScreenshotResult?.invoke(null)
+             }
+         }
+     }
+diff --git a/mobile/android/android-components/components/browser/thumbnails/src/test/java/mozilla/components/browser/thumbnails/BrowserThumbnailsTest.kt b/mobile/android/android-components/components/browser/thumbnails/src/test/java/mozilla/components/browser/thumbnails/BrowserThumbnailsTest.kt
+index c9c1378a..7209675b 100644
+--- a/mobile/android/android-components/components/browser/thumbnails/src/test/java/mozilla/components/browser/thumbnails/BrowserThumbnailsTest.kt
++++ b/mobile/android/android-components/components/browser/thumbnails/src/test/java/mozilla/components/browser/thumbnails/BrowserThumbnailsTest.kt
+@@ -18,6 +18,8 @@ import mozilla.components.support.test.middleware.CaptureActionsMiddleware
+ import mozilla.components.support.test.mock
+ import mozilla.components.support.test.robolectric.testContext
+ import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
+ import org.junit.Before
+ import org.junit.Test
+ import org.junit.runner.RunWith
+@@ -147,6 +149,76 @@ class BrowserThumbnailsTest {
+         }
+     }
+ 
++    @Suppress("UNCHECKED_CAST")
++    @Test
++    fun `requestScreenshot invokes completion callback with captured bitmap after updating the store`() {
++        val bitmap: Bitmap = mock()
++
++        `when`(engineView.captureThumbnail(any()))
++            .thenAnswer {
++                // if engineView responds with a bitmap
++                (it.arguments[0] as (Bitmap?) -> Unit).invoke(bitmap)
++            }
++
++        var callbackInvoked = false
++        var callbackResult: Bitmap? = null
++
++        thumbnails.requestScreenshot { result ->
++            callbackInvoked = true
++            callbackResult = result
++
++            // The store must already contain the freshly captured thumbnail by the time the
++            // callback runs, so a consumer (e.g. the tabs tray) reads an up-to-date thumbnail
++            // rather than a stale one.
++            captureActionsMiddleware.assertFirstAction(ContentAction.UpdateThumbnailAction::class) { action ->
++                assertEquals(tabId, action.sessionId)
++                assertEquals(bitmap, action.thumbnail)
++            }
++        }
++
++        assertTrue(callbackInvoked)
++        assertEquals(bitmap, callbackResult)
++    }
++
++    @Suppress("UNCHECKED_CAST")
++    @Test
++    fun `requestScreenshot invokes completion callback with null when no bitmap is captured`() {
++        `when`(engineView.captureThumbnail(any()))
++            .thenAnswer {
++                // if engineView responds without a bitmap
++                (it.arguments[0] as (Bitmap?) -> Unit).invoke(null)
++            }
++
++        var callbackInvoked = false
++        var callbackResult: Bitmap? = mock()
++
++        thumbnails.requestScreenshot { result ->
++            callbackInvoked = true
++            callbackResult = result
++        }
++
++        assertTrue(callbackInvoked)
++        assertNull(callbackResult)
++        captureActionsMiddleware.assertNotDispatched(ContentAction.UpdateThumbnailAction::class)
++    }
++
++    @Test
++    fun `requestScreenshot invokes completion callback with null and does not capture when low on memory`() {
++        thumbnails.testLowMemory = true
++
++        var callbackInvoked = false
++        var callbackResult: Bitmap? = mock()
++
++        thumbnails.requestScreenshot { result ->
++            callbackInvoked = true
++            callbackResult = result
++        }
++
++        assertTrue(callbackInvoked)
++        assertNull(callbackResult)
++        verify(engineView, never()).captureThumbnail(any())
++    }
++
+     @Test
+     fun `when a page is loaded and the os is in low memory condition thumbnail should not be captured`() {
+         store.dispatch(ContentAction.UpdateThumbnailAction(tabId, mock()))
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/BaseBrowserFragment.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/BaseBrowserFragment.kt
+index 60df5972..c964524a 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/BaseBrowserFragment.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/browser/BaseBrowserFragment.kt
+@@ -1696,7 +1696,21 @@ abstract class BaseBrowserFragment :
+     }
+ 
+     private fun onTabCounterClicked(browsingMode: BrowsingMode) {
+-        thumbnailsFeature.get()?.requestScreenshot()
++        val thumbnails = thumbnailsFeature.get()
++        if (thumbnails != null) {
++            // Capture an up-to-date screenshot of the current tab *before* opening the tabs tray
++            // and only navigate once the new thumbnail has been captured and stored. Otherwise the
++            // tray would read the previously captured thumbnail from disk and show a stale preview
++            // (e.g. from before the user scrolled or interacted with the page).
++            thumbnails.requestScreenshot {
++                navigateToTabManagement(browsingMode)
++            }
++        } else {
++            navigateToTabManagement(browsingMode)
++        }
++    }
++
++    private fun navigateToTabManagement(browsingMode: BrowsingMode) {
+         findNavController().nav(
+             R.id.browserFragment,
+             BrowserFragmentDirections.actionGlobalTabManagementFragment(
+diff --git a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/toolbar/BrowserToolbarMiddleware.kt b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/toolbar/BrowserToolbarMiddleware.kt
+index 1b796cdd..a6fbbe2b 100644
+--- a/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/toolbar/BrowserToolbarMiddleware.kt
++++ b/mobile/android/fenix/app/src/main/java/org/mozilla/fenix/components/toolbar/BrowserToolbarMiddleware.kt
+@@ -296,17 +296,27 @@ class BrowserToolbarMiddleware(
+             }
+ 
+             is TabCounterClicked -> {
+-                thumbnailsFeature()?.requestScreenshot()
++                val navigateToTabsTray = {
++                    navController.nav(
++                        R.id.browserFragment,
++                        BrowserFragmentDirections.actionGlobalTabManagementFragment(
++                            page = when (browsingModeManager.mode) {
++                                Normal -> Page.NormalTabs
++                                Private -> Page.PrivateTabs
++                            },
++                        ),
++                    )
++                }
+ 
+-                navController.nav(
+-                    R.id.browserFragment,
+-                    BrowserFragmentDirections.actionGlobalTabManagementFragment(
+-                        page = when (browsingModeManager.mode) {
+-                            Normal -> Page.NormalTabs
+-                            Private -> Page.PrivateTabs
+-                        },
+-                    ),
+-                )
++                val thumbnails = thumbnailsFeature()
++                if (thumbnails != null) {
++                    // Wait for an up-to-date screenshot of the current tab before opening the tabs
++                    // tray, so it shows the current state of the page instead of a stale preview
++                    // captured earlier (e.g. before the user scrolled or interacted with the page).
++                    thumbnails.requestScreenshot { navigateToTabsTray() }
++                } else {
++                    navigateToTabsTray()
++                }
+ 
+                 next(action)
+             }
+diff --git a/mobile/android/fenix/app/src/test/java/org/mozilla/fenix/components/toolbar/BrowserToolbarMiddlewareTest.kt b/mobile/android/fenix/app/src/test/java/org/mozilla/fenix/components/toolbar/BrowserToolbarMiddlewareTest.kt
+index 58993d2c..258e2ef2 100644
+--- a/mobile/android/fenix/app/src/test/java/org/mozilla/fenix/components/toolbar/BrowserToolbarMiddlewareTest.kt
++++ b/mobile/android/fenix/app/src/test/java/org/mozilla/fenix/components/toolbar/BrowserToolbarMiddlewareTest.kt
+@@ -6,6 +6,7 @@
+ 
+ package org.mozilla.fenix.components.toolbar
+ 
++import android.graphics.Bitmap
+ import androidx.navigation.NavController
+ import androidx.navigation.NavDestination
+ import androidx.navigation.NavDirections
+@@ -535,6 +536,11 @@ class BrowserToolbarMiddlewareTest {
+         every { navController.currentDestination?.id } returns R.id.browserFragment
+         val browsingModeManager = SimpleBrowsingModeManager(Normal)
+         val middleware = buildMiddleware(browserStore = browserStore, browsingModeManager = browsingModeManager)
++        // The tabs tray should only be opened once an up-to-date screenshot has been captured,
++        // so invoke the completion callback to simulate the screenshot having been taken.
++        every { thumbnailsFeature.requestScreenshot(any()) } answers {
++            firstArg<((Bitmap?) -> Unit)?>()?.invoke(mockk())
++        }
+         val toolbarStore = buildStore(middleware)
+         val tabCounterButton = toolbarStore.state.displayState.browserActionsEnd[1] as TabCounterAction
+ 
+@@ -547,7 +553,7 @@ class BrowserToolbarMiddlewareTest {
+             )
+         }
+         verify {
+-            thumbnailsFeature.requestScreenshot()
++            thumbnailsFeature.requestScreenshot(any())
+         }
+     }
+ 
+@@ -558,6 +564,11 @@ class BrowserToolbarMiddlewareTest {
+         }
+         val browsingModeManager = SimpleBrowsingModeManager(Private)
+         val thumbnailsFeature: BrowserThumbnails = mockk(relaxed = true)
++        // The tabs tray should only be opened once an up-to-date screenshot has been captured,
++        // so invoke the completion callback to simulate the screenshot having been taken.
++        every { thumbnailsFeature.requestScreenshot(any()) } answers {
++            firstArg<((Bitmap?) -> Unit)?>()?.invoke(mockk())
++        }
+         val middleware = buildMiddleware(
+             navController = navController,
+             browsingModeManager = browsingModeManager,
+@@ -579,7 +590,7 @@ class BrowserToolbarMiddlewareTest {
+             )
+         }
+         verify {
+-            thumbnailsFeature.requestScreenshot()
++            thumbnailsFeature.requestScreenshot(any())
+         }
+     }
+ 
